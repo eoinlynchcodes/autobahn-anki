@@ -28,10 +28,11 @@ export default function Home() {
         </div>
         <div className="mt-16 grid grid-cols-1 md:grid-cols-3 gap-8 text-left">
           <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
-            <h3 className="font-semibold text-lg mb-2">Spaced Repetition</h3>
+            <h3 className="font-semibold text-lg mb-2">Adaptive Study</h3>
             <p className="text-gray-600 text-sm">
-              SM-2 algorithm schedules reviews at optimal intervals so you
-              remember more with less effort.
+              Every answer tunes what comes next: missed cards come back fast,
+              new ones arrive as quickly as you can take them, and each card is
+              tested in both directions.
             </p>
           </div>
           <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
