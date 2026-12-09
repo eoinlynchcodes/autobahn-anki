@@ -1,524 +1,306 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
-import Link from "next/link";
-import { createClient } from "@/lib/supabase/client";
 import AppShell from "@/components/app-shell";
-import type { Card, Deck } from "@/lib/types";
+import StudySession from "@/components/study/study-session";
 import {
-  calculateNextReview,
-  qualityFromButton,
-} from "@/lib/spaced-repetition";
+  type StudySettings,
+  loadSettings,
+  saveSettings,
+} from "@/components/study/settings";
+import type { MemoryState } from "@/lib/memory-model";
+import {
+  type Attempt,
+  type Direction,
+  type DirectionRecord,
+  StudyEngine,
+  type StudyCard,
+} from "@/lib/study-engine";
+import { createClient } from "@/lib/supabase/client";
+import { fetchAll, isMissingTable } from "@/lib/supabase/fetch-all";
+import type { CardMemoryRow, Deck } from "@/lib/types";
 
-type ReviewButton = "again" | "hard" | "good" | "easy";
-// "review" works through due cards and updates their schedule.
-// "practice" drills the least confident cards and leaves the schedule alone.
-type SessionMode = "review" | "practice";
+// Recent answers used to judge which direction is weaker before this session
+const HISTORY_FOR_PRIORS = 500;
 
-const PRACTICE_ROUND_SIZE = 20;
-const GENERATE_COUNT = 10;
+type LoadState =
+  | { status: "loading" }
+  | { status: "needs-migration" }
+  | { status: "error" }
+  | { status: "ready"; deck: Deck; engine: StudyEngine; settings: StudySettings; userId: string };
 
-function shuffle<T>(items: T[]): T[] {
-  const result = [...items];
-  for (let i = result.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [result[i], result[j]] = [result[j], result[i]];
-  }
-  return result;
+interface ReviewInsert {
+  user_id: string;
+  deck_id: string;
+  card_id: string;
+  direction: Direction;
+  grade: number;
+  correct: boolean;
+  reason: string;
+  response_ms: number;
+  typed_answer: string | null;
+  recall_before: number | null;
+  reviewed_at: string;
 }
 
-export default function ReviewPage() {
+function toMemoryState(row: CardMemoryRow): MemoryState {
+  return {
+    stability: row.stability,
+    difficulty: row.difficulty,
+    reps: row.reps,
+    lapses: row.lapses,
+    lastReview: new Date(row.last_review),
+    due: new Date(row.due),
+  };
+}
+
+export default function StudyPage() {
   const params = useParams();
   const router = useRouter();
   const deckId = params.deckId as string;
-  const supabase = createClient();
+  const [supabase] = useState(() => createClient());
+  const [state, setState] = useState<LoadState>({ status: "loading" });
+  const [syncError, setSyncError] = useState<string | null>(null);
 
-  const [deck, setDeck] = useState<Deck | null>(null);
-  const [mode, setMode] = useState<SessionMode>("review");
-  const [cards, setCards] = useState<Card[]>([]);
-  const [currentIndex, setCurrentIndex] = useState(0);
-  const [totalCards, setTotalCards] = useState(0);
-  const [showAnswer, setShowAnswer] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
-  const [grammarExplanation, setGrammarExplanation] = useState("");
-  const [grammarLoading, setGrammarLoading] = useState(false);
-  const [grammarQuestion, setGrammarQuestion] = useState("");
-  const [showGrammar, setShowGrammar] = useState(false);
-  const [done, setDone] = useState(false);
-  const [generating, setGenerating] = useState(false);
-  const [generateError, setGenerateError] = useState("");
-
-  const currentCard = cards[currentIndex] || null;
+  // Answers are saved in order, one batch at a time. Anything that fails to
+  // save is retried with the next answer.
+  const saveQueue = useRef<Promise<void>>(Promise.resolve());
+  const pendingMemory = useRef(new Map<string, CardMemoryRow>());
+  const pendingReviews = useRef<ReviewInsert[]>([]);
 
   useEffect(() => {
+    let cancelled = false;
+
     async function load() {
-      const { data: deckData } = await supabase
-        .from("decks")
-        .select("*")
-        .eq("id", deckId)
-        .single();
+      try {
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+        if (!user) {
+          router.push("/login");
+          return;
+        }
 
-      if (!deckData) {
-        router.push("/dashboard");
-        return;
+        const { data: deck } = await supabase
+          .from("decks")
+          .select("*")
+          .eq("id", deckId)
+          .single();
+        if (!deck) {
+          router.push("/dashboard");
+          return;
+        }
+
+        const [cards, memory, log] = await Promise.all([
+          fetchAll<StudyCard>((from, to) =>
+            supabase
+              .from("cards")
+              .select("id, front, back, notes")
+              .eq("deck_id", deckId)
+              .order("created_at")
+              .order("id")
+              .range(from, to)
+          ),
+          fetchAll<CardMemoryRow>((from, to) =>
+            supabase
+              .from("card_memory")
+              .select("*")
+              .eq("deck_id", deckId)
+              .order("card_id")
+              .order("direction")
+              .range(from, to)
+          ),
+          supabase
+            .from("review_log")
+            .select("direction, correct, reason")
+            .eq("deck_id", deckId)
+            .order("reviewed_at", { ascending: false })
+            .limit(HISTORY_FOR_PRIORS),
+        ]);
+        if (log.error) throw log.error;
+
+        const prior: Record<Direction, DirectionRecord> = {
+          forward: { correct: 0, total: 0 },
+          reverse: { correct: 0, total: 0 },
+        };
+        for (const row of log.data ?? []) {
+          if (row.reason === "new") continue; // first sightings aren't tests
+          const record = prior[row.direction as Direction];
+          if (!record) continue;
+          record.total++;
+          if (row.correct) record.correct++;
+        }
+
+        const settings = loadSettings(deckId);
+        const engine = new StudyEngine(
+          cards,
+          memory.map((row) => ({
+            cardId: row.card_id,
+            direction: row.direction,
+            state: toMemoryState(row),
+          })),
+          { directions: settings.directions, newCards: settings.newCards },
+          prior
+        );
+        if (!cancelled) {
+          setState({ status: "ready", deck, engine, settings, userId: user.id });
+        }
+      } catch (error) {
+        if (cancelled) return;
+        console.error("Failed to load study session:", error);
+        setState({ status: isMissingTable(error) ? "needs-migration" : "error" });
       }
-      setDeck(deckData);
-
-      const { count } = await supabase
-        .from("cards")
-        .select("*", { count: "exact", head: true })
-        .eq("deck_id", deckId);
-      setTotalCards(count || 0);
-
-      const now = new Date().toISOString();
-      const { data: cardData } = await supabase
-        .from("cards")
-        .select("*")
-        .eq("deck_id", deckId)
-        .lte("next_review", now)
-        .order("next_review", { ascending: true });
-
-      if (!cardData || cardData.length === 0) {
-        setDone(true);
-      } else {
-        setCards(cardData);
-      }
-      setLoading(false);
     }
+
     load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deckId]);
+    return () => {
+      cancelled = true;
+    };
+  }, [deckId, supabase, router]);
 
-  const handleReview = useCallback(
-    async (button: ReviewButton) => {
-      if (!currentCard) return;
+  const flushSaves = useCallback(() => {
+    saveQueue.current = saveQueue.current.then(async () => {
+      const memoryRows = [...pendingMemory.current.values()];
+      const reviewRows = pendingReviews.current;
+      if (memoryRows.length === 0 && reviewRows.length === 0) return;
+      pendingMemory.current = new Map();
+      pendingReviews.current = [];
 
-      const quality = qualityFromButton(button);
-      const schedule = calculateNextReview(
-        quality,
-        currentCard.ease_factor,
-        currentCard.interval,
-        currentCard.repetitions
+      let memoryFailed = false;
+      let reviewsFailed = false;
+      try {
+        const [memoryResult, reviewResult] = await Promise.all([
+          memoryRows.length
+            ? supabase.from("card_memory").upsert(memoryRows, { onConflict: "card_id,direction" })
+            : { error: null },
+          reviewRows.length ? supabase.from("review_log").insert(reviewRows) : { error: null },
+        ]);
+        memoryFailed = !!memoryResult.error;
+        reviewsFailed = !!reviewResult.error;
+        if (memoryResult.error) console.error("Saving card memory failed:", memoryResult.error);
+        if (reviewResult.error) console.error("Saving review log failed:", reviewResult.error);
+      } catch (error) {
+        console.error("Saving answers failed:", error);
+        memoryFailed = reviewsFailed = true;
+      }
+
+      if (memoryFailed) {
+        // Keep the newer state if the card was answered again in the meantime
+        for (const row of memoryRows) {
+          const key = `${row.card_id}:${row.direction}`;
+          if (!pendingMemory.current.has(key)) pendingMemory.current.set(key, row);
+        }
+      }
+      if (reviewsFailed) pendingReviews.current.unshift(...reviewRows);
+      setSyncError(
+        memoryFailed || reviewsFailed
+          ? "Some answers haven't saved yet. They'll retry with your next answer. Check your connection."
+          : null
       );
-
-      await supabase
-        .from("cards")
-        .update({
-          ease_factor: schedule.easeFactor,
-          interval: schedule.interval,
-          repetitions: schedule.repetitions,
-          next_review: schedule.nextReview.toISOString(),
-          last_reviewed: new Date().toISOString(),
-        })
-        .eq("id", currentCard.id);
-
-      resetCard();
-
-      if (currentIndex + 1 >= cards.length) {
-        setDone(true);
-      } else {
-        setCurrentIndex(currentIndex + 1);
-      }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [currentCard, currentIndex, cards.length]
-  );
-
-  const handlePractice = useCallback(
-    (gotIt: boolean) => {
-      if (!currentCard) return;
-
-      // Missed cards go to the back of the queue so they come up again this round
-      const queue = gotIt ? cards : [...cards, currentCard];
-      if (!gotIt) setCards(queue);
-
-      resetCard();
-
-      if (currentIndex + 1 >= queue.length) {
-        setDone(true);
-      } else {
-        setCurrentIndex(currentIndex + 1);
-      }
-    },
-    [currentCard, currentIndex, cards]
-  );
-
-  function resetCard() {
-    setShowAnswer(false);
-    setShowGrammar(false);
-    setGrammarExplanation("");
-    setGrammarQuestion("");
-  }
-
-  function startSession(sessionMode: SessionMode, sessionCards: Card[]) {
-    setMode(sessionMode);
-    setCards(sessionCards);
-    setCurrentIndex(0);
-    resetCard();
-    setDone(false);
-  }
-
-  async function startPractice() {
-    setLoading(true);
-    // Least confident first: shortest interval (just missed or barely known),
-    // then lowest ease (struggled with most), then soonest due
-    const { data: cardData } = await supabase
-      .from("cards")
-      .select("*")
-      .eq("deck_id", deckId)
-      .order("interval", { ascending: true })
-      .order("ease_factor", { ascending: true })
-      .order("next_review", { ascending: true })
-      .limit(PRACTICE_ROUND_SIZE);
-
-    if (cardData && cardData.length > 0) {
-      startSession("practice", shuffle(cardData));
-    }
-    setLoading(false);
-  }
-
-  async function generateCards() {
-    setGenerating(true);
-    setGenerateError("");
-
-    try {
-      const res = await fetch("/api/generate-cards", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ deckId, count: GENERATE_COUNT }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        setTotalCards((total) => total + data.cards.length);
-        startSession("review", data.cards);
-      } else {
-        setGenerateError(data.error || "Could not generate cards.");
-      }
-    } catch {
-      setGenerateError("Error generating cards. Check your API key.");
-    }
-    setGenerating(false);
-  }
-
-  async function saveToNotebook() {
-    if (!currentCard || !deck) return;
-    setSaving(true);
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-    if (!user) return;
-
-    await supabase.from("notebook").insert({
-      user_id: user.id,
-      term: currentCard.front,
-      translation: currentCard.back,
-      language_from: deck.source_language,
-      language_to: deck.target_language,
-      source_card_id: currentCard.id,
     });
-    setSaving(false);
-    setSaved(true);
-    setTimeout(() => setSaved(false), 2000);
-  }
+  }, [supabase]);
 
-  async function askGrammar(customQuestion?: string) {
-    if (!currentCard || !deck) return;
-    setGrammarLoading(true);
-    setShowGrammar(true);
-
-    try {
-      const res = await fetch("/api/grammar", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          front: currentCard.front,
-          back: currentCard.back,
-          question: customQuestion || "",
-          sourceLanguage: deck.source_language,
-          targetLanguage: deck.target_language,
-        }),
+  const onAnswer = useCallback(
+    (attempt: Attempt, memory: MemoryState) => {
+      if (state.status !== "ready") return;
+      const { deck, userId } = state;
+      pendingMemory.current.set(attempt.key, {
+        card_id: attempt.cardId,
+        direction: attempt.direction,
+        user_id: userId,
+        deck_id: deck.id,
+        stability: memory.stability,
+        difficulty: memory.difficulty,
+        reps: memory.reps,
+        lapses: memory.lapses,
+        last_review: memory.lastReview.toISOString(),
+        due: memory.due.toISOString(),
       });
-      const data = await res.json();
-      setGrammarExplanation(
-        data.explanation || "Could not get explanation."
-      );
-    } catch {
-      setGrammarExplanation("Error getting explanation. Check your API key.");
-    }
-    setGrammarLoading(false);
-  }
+      pendingReviews.current.push({
+        user_id: userId,
+        deck_id: deck.id,
+        card_id: attempt.cardId,
+        direction: attempt.direction,
+        grade: attempt.grade,
+        correct: attempt.correct,
+        reason: attempt.reason,
+        response_ms: attempt.responseMs,
+        typed_answer: attempt.typed?.trim() || null,
+        recall_before: attempt.recallBefore,
+        reviewed_at: attempt.at.toISOString(),
+      });
+      flushSaves();
+    },
+    [state, flushSaves]
+  );
 
-  // Keyboard shortcuts
-  useEffect(() => {
-    function handleKeyDown(e: KeyboardEvent) {
-      if (done) return;
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+  const onSaveToNotebook = useCallback(
+    async (card: StudyCard) => {
+      if (state.status !== "ready") return false;
+      const { error } = await supabase.from("notebook").insert({
+        user_id: state.userId,
+        term: card.front,
+        translation: card.back,
+        notes: card.notes,
+        language_from: state.deck.source_language,
+        language_to: state.deck.target_language,
+        source_card_id: card.id,
+      });
+      return !error;
+    },
+    [state, supabase]
+  );
 
-      if (!showAnswer && e.key === " ") {
-        e.preventDefault();
-        setShowAnswer(true);
-      } else if (showAnswer && mode === "practice") {
-        if (e.key === "1") {
-          handlePractice(false);
-        } else if (e.key === "2" || e.key === "3" || e.key === "4") {
-          handlePractice(true);
-        }
-      } else if (showAnswer) {
-        switch (e.key) {
-          case "1":
-            handleReview("again");
-            break;
-          case "2":
-            handleReview("hard");
-            break;
-          case "3":
-            handleReview("good");
-            break;
-          case "4":
-            handleReview("easy");
-            break;
-        }
-      }
-    }
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [done, mode, showAnswer, handleReview, handlePractice]);
-
-  if (loading) {
-    return (
-      <AppShell>
-        <div className="text-center text-gray-500 py-12">Loading...</div>
-      </AppShell>
-    );
-  }
-
-  if (done) {
-    const finishedPractice = mode === "practice";
-
-    return (
-      <AppShell>
-        {/* Keyed so React doesn't recycle the practice buttons into this view (they flash red) */}
-        <div key="done" className="max-w-xl mx-auto py-10">
-          <div className="text-center mb-8">
-            <h1 className="text-2xl font-bold mb-2">
-              {totalCards === 0
-                ? "No cards yet"
-                : finishedPractice
-                  ? "Practice round complete!"
-                  : "All caught up!"}
-            </h1>
-            <p className="text-gray-500">
-              {totalCards === 0
-                ? "Add some cards to start studying this deck."
-                : finishedPractice
-                  ? "Nice work. Go another round, or add some new cards."
-                  : "Nothing else is due in this deck right now, but you can keep going."}
-            </p>
-          </div>
-
-          <div className="space-y-4">
-            {totalCards > 0 && (
-              <div className="bg-white border border-gray-200 rounded-xl p-5">
-                <h2 className="font-semibold">Practice your weakest cards</h2>
-                <p className="text-sm text-gray-500 mt-1">
-                  Go over the {Math.min(PRACTICE_ROUND_SIZE, totalCards)}{" "}
-                  cards you&apos;re least confident in. Cards you miss come back
-                  until you get them, and your review schedule stays the same.
-                </p>
-                <button
-                  onClick={startPractice}
-                  className="mt-4 bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-blue-700 transition"
-                >
-                  {finishedPractice ? "Practice again" : "Start practice"}
-                </button>
-              </div>
-            )}
-
-            <div className="bg-white border border-gray-200 rounded-xl p-5">
-              <h2 className="font-semibold">Add more cards</h2>
-              <p className="text-sm text-gray-500 mt-1">
-                Have Claude write {GENERATE_COUNT} new cards that fit this deck,
-                then study them right away.
-              </p>
-              <div className="mt-4 flex items-center gap-4">
-                <button
-                  onClick={generateCards}
-                  disabled={generating}
-                  className="bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-blue-700 transition disabled:opacity-50"
-                >
-                  {generating
-                    ? "Generating..."
-                    : `Generate ${GENERATE_COUNT} cards`}
-                </button>
-                <Link
-                  href={`/deck/${deckId}?add=1`}
-                  className="text-sm text-blue-600 hover:underline"
-                >
-                  Add your own
-                </Link>
-              </div>
-              {generateError && (
-                <div className="mt-3 bg-red-50 text-red-600 p-3 rounded-lg text-sm">
-                  {generateError}
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="text-center mt-8">
-            <button
-              onClick={() => router.push("/dashboard")}
-              className="text-sm text-gray-500 hover:text-gray-700 transition"
-            >
-              Back to Decks
-            </button>
-          </div>
-        </div>
-      </AppShell>
-    );
-  }
+  const onSettingsChange = useCallback(
+    (settings: StudySettings) => saveSettings(deckId, settings),
+    [deckId]
+  );
 
   return (
     <AppShell>
-      <div className="max-w-xl mx-auto">
-        <div className="flex items-center justify-between mb-4">
-          <h1 className="text-lg font-semibold text-gray-700">
-            {deck?.name}
-            {mode === "practice" && (
-              <span className="ml-2 align-middle text-xs font-medium bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full">
-                Practice
-              </span>
-            )}
-          </h1>
-          <span className="text-sm text-gray-400">
-            {currentIndex + 1} / {cards.length}
-          </span>
+      {state.status === "loading" && (
+        <div className="text-center text-gray-500 py-12">Loading...</div>
+      )}
+
+      {state.status === "needs-migration" && (
+        <div className="max-w-xl mx-auto py-10">
+          <h1 className="text-2xl font-bold mb-2">One database update needed</h1>
+          <p className="text-gray-600">
+            Studying now tracks each card in both directions, which needs two new
+            tables. In the Supabase SQL Editor, run{" "}
+            <code className="text-sm bg-gray-100 px-1.5 py-0.5 rounded">
+              src/lib/supabase/migrations/001_adaptive_study.sql
+            </code>
+            , then reload this page. Your existing progress carries over.
+          </p>
         </div>
+      )}
 
-        {/* Card */}
-        <div
-          className="bg-white border border-gray-200 rounded-2xl p-8 text-center min-h-[200px] flex flex-col items-center justify-center cursor-pointer"
-          onClick={() => !showAnswer && setShowAnswer(true)}
-        >
-          <p className="text-2xl font-medium mb-2">{currentCard?.front}</p>
-          {showAnswer && (
-            <>
-              <hr className="w-16 my-4 border-gray-200" />
-              <p className="text-xl text-gray-600">{currentCard?.back}</p>
-            </>
-          )}
-          {!showAnswer && (
-            <p className="text-sm text-gray-400 mt-4">
-              Tap to reveal &middot; Space
-            </p>
-          )}
+      {state.status === "error" && (
+        <div className="max-w-xl mx-auto py-10 text-center">
+          <h1 className="text-2xl font-bold mb-2">Couldn&apos;t load this deck</h1>
+          <p className="text-gray-500">Check your connection and try again.</p>
+          <button
+            onClick={() => window.location.reload()}
+            className="mt-6 bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-blue-700 transition"
+          >
+            Reload
+          </button>
         </div>
+      )}
 
-        {/* Practice buttons */}
-        {showAnswer && mode === "practice" && (
-          <div className="grid grid-cols-2 gap-2 mt-4">
-            <button
-              onClick={() => handlePractice(false)}
-              className="bg-red-500 text-white py-3 rounded-xl font-medium text-sm hover:opacity-90 transition"
-            >
-              Again
-            </button>
-            <button
-              onClick={() => handlePractice(true)}
-              className="bg-green-500 text-white py-3 rounded-xl font-medium text-sm hover:opacity-90 transition"
-            >
-              Got it
-            </button>
-          </div>
-        )}
-
-        {/* Review buttons */}
-        {showAnswer && mode === "review" && (
-          <div className="grid grid-cols-4 gap-2 mt-4">
-            {(
-              [
-                { key: "again", label: "Again", color: "bg-red-500" },
-                { key: "hard", label: "Hard", color: "bg-orange-500" },
-                { key: "good", label: "Good", color: "bg-green-500" },
-                { key: "easy", label: "Easy", color: "bg-blue-500" },
-              ] as const
-            ).map(({ key, label, color }) => (
-              <button
-                key={key}
-                onClick={() => handleReview(key)}
-                className={`${color} text-white py-3 rounded-xl font-medium text-sm hover:opacity-90 transition`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {/* Action buttons */}
-        {showAnswer && (
-          <div className="flex gap-2 mt-3">
-            <button
-              onClick={saveToNotebook}
-              disabled={saving || saved}
-              className="flex-1 bg-gray-100 text-gray-700 py-2 rounded-lg text-sm font-medium hover:bg-gray-200 transition disabled:opacity-50"
-            >
-              {saved ? "Saved!" : saving ? "Saving..." : "Save to Notebook"}
-            </button>
-            <button
-              onClick={() => askGrammar()}
-              disabled={grammarLoading}
-              className="flex-1 bg-gray-100 text-gray-700 py-2 rounded-lg text-sm font-medium hover:bg-gray-200 transition disabled:opacity-50"
-            >
-              {grammarLoading ? "Asking..." : "Explain Grammar"}
-            </button>
-          </div>
-        )}
-
-        {/* Grammar explanation */}
-        {showGrammar && (
-          <div className="mt-4 bg-blue-50 border border-blue-100 rounded-xl p-4">
-            <h3 className="font-semibold text-sm text-blue-800 mb-2">
-              Grammar Explanation
-            </h3>
-            {grammarLoading ? (
-              <p className="text-sm text-blue-600">Thinking...</p>
-            ) : (
-              <div className="text-sm text-blue-900 whitespace-pre-wrap">
-                {grammarExplanation}
-              </div>
-            )}
-            <div className="mt-3 flex gap-2">
-              <input
-                type="text"
-                value={grammarQuestion}
-                onChange={(e) => setGrammarQuestion(e.target.value)}
-                placeholder="Ask a follow-up..."
-                className="flex-1 px-3 py-1.5 border border-blue-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-400"
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && grammarQuestion.trim()) {
-                    askGrammar(grammarQuestion);
-                    setGrammarQuestion("");
-                  }
-                }}
-              />
-              <button
-                onClick={() => {
-                  if (grammarQuestion.trim()) {
-                    askGrammar(grammarQuestion);
-                    setGrammarQuestion("");
-                  }
-                }}
-                className="px-3 py-1.5 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition"
-              >
-                Ask
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+      {state.status === "ready" && (
+        <StudySession
+          deck={state.deck}
+          engine={state.engine}
+          initialSettings={state.settings}
+          syncError={syncError}
+          onSettingsChange={onSettingsChange}
+          onAnswer={onAnswer}
+          onSaveToNotebook={onSaveToNotebook}
+        />
+      )}
     </AppShell>
   );
 }
